@@ -1,0 +1,46 @@
+# Keep the Docker build context small. Context = repo root; the Dockerfile only needs
+# model/ (baked weights) and serve/serve.py + serve/qwen_no_think.jinja.
+#
+# NOTE: unlike .gitignore, this does NOT ignore *.safetensors / model weights — those
+# live under model/ and MUST be sent to the build so they get baked into the image.
+
+# VCS / tooling
+.git
+.gitignore
+.dockerignore
+.vscode/
+.idea/
+
+# Python caches
+**/__pycache__/
+*.py[cod]
+.venv/
+venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# The submission tarball itself (can be many GB) — never send it into the context
+image.tar.gz
+*.tar.gz
+
+# Dev-only code/orchestration not needed inside the image
+modal_app.py
+eval/
+quantize/
+submit/
+
+# Docs / private notes
+*.md
+
+# Local HF download dir (we bake from model/, not this) + caches
+qwen-weights/
+hf_cache/
+.cache/
+
+# Scratch / OS
+_tmp_*
+*.tmp
+*.log
+.DS_Store
+Thumbs.db

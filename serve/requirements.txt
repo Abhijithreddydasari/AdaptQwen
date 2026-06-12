@@ -1,0 +1,5 @@
+# Runtime deps for serve.py (the 8080 proxy). vLLM itself is installed separately
+# (in the Dockerfile / Modal image) because it is large and CUDA-specific.
+fastapi>=0.110
+uvicorn[standard]>=0.29
+httpx>=0.27

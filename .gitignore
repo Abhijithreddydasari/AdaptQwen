@@ -1,0 +1,54 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+env/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# ---- Model weights & build artifacts (large; never commit) ----
+model/
+qwen-weights/
+qwen-base/
+qwen-awq/
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+image.tar.gz
+*.tar.gz
+
+# ---- Eval / benchmark outputs ----
+baseline.json
+latency_*.json
+latency_results.json
+*.log
+
+# ---- Modal / HuggingFace caches ----
+.modal/
+.cache/
+hf_cache/
+
+# ---- Secrets / local env ----
+.env
+.env.*
+
+# ---- Editor / OS ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# ---- Scratch ----
+_tmp_*
+*.tmp
+
+# ---- Private strategy & learning notes (keep local, not in the public repo) ----
+RESOURCES.md
+STRATEGY.md

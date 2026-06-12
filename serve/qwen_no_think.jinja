@@ -1,0 +1,31 @@
+{#-
+  qwen_no_think.jinja - "thinking OFF" chat template for Qwen3.5.
+
+  IMPORTANT: This is a known-good *fallback*. By default serve.py controls thinking via
+  the per-request `chat_template_kwargs.enable_thinking` flag against the model's built-in
+  template, which is the most faithful path. Only wire this file in (CHAT_TEMPLATE env) if
+  the scoring harness expects a server-side no-think template for the MMLU-Pro / IFEval
+  passes. If the competition publishes an official qwen_no_think.jinja, replace this file
+  with theirs verbatim.
+
+  Behaviour: renders the conversation in Qwen ChatML and primes the assistant turn with an
+  empty <think></think> block so the model emits a direct answer (no reasoning trace).
+-#}
+{%- if messages[0].role == 'system' -%}
+<|im_start|>system
+{{ messages[0].content }}<|im_end|>
+{%- set loop_messages = messages[1:] -%}
+{%- else -%}
+{%- set loop_messages = messages -%}
+{%- endif -%}
+{%- for message in loop_messages -%}
+<|im_start|>{{ message.role }}
+{{ message.content }}<|im_end|>
+{% endfor -%}
+{%- if add_generation_prompt -%}
+<|im_start|>assistant
+<think>
+
+</think>
+
+{%- endif -%}

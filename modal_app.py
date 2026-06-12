@@ -69,7 +69,20 @@ import modal
 # --- Bleeding-edge: verify this vLLM build loads Qwen3.5 + MTP; bump/nightly if not. ---
 VLLM_VERSION = os.environ.get("ADAPTFM_VLLM_VERSION", "0.11.0")
 MODEL_REPO = "Qwen/Qwen3.5-4B"
-DEFAULT_PHASE = "phase2"  # phase used by `modal serve modal_app.py`
+# Phase used by `modal serve modal_app.py`. Override per session (cmd):
+#   set ADAPTFM_PHASE=baseline   (serve the base model before you've quantized)
+DEFAULT_PHASE = os.environ.get("ADAPTFM_PHASE", "phase2")
+
+# Optional HF token. The Qwen weights are PUBLIC (your download worked without one), so a
+# token is only needed for higher Hub rate limits / pulling gated eval datasets. Store it
+# SAFELY as a Modal Secret - it lives in Modal's encrypted store, never on disk or in git:
+#   modal secret create huggingface HF_TOKEN=hf_xxxxx
+# then enable it for the session (cmd):  set ADAPTFM_USE_HF_SECRET=1
+HF_SECRETS = (
+    [modal.Secret.from_name("huggingface")]
+    if os.environ.get("ADAPTFM_USE_HF_SECRET") == "1"
+    else []
+)
 
 # Per-phase serving env. serve.py reads all of these. Adding a phase = adding a dict.
 PHASE_CONFIGS: dict[str, dict[str, str]] = {
@@ -103,13 +116,46 @@ PHASE_CONFIGS: dict[str, dict[str, str]] = {
 
 app = modal.App("adaptfm-qwen")
 
-# Dev image: vLLM + quantization + serving deps, with our local scripts mounted.
-image = (
+# Mount our local scripts into every image.
+def with_code(img: "modal.Image") -> "modal.Image":
+    return (
+        img.add_local_dir("serve", remote_path="/root/serve")
+        .add_local_dir("eval", remote_path="/root/eval")
+        .add_local_dir("quantize", remote_path="/root/quantize")
+    )
+
+
+# Three purpose-built images so the cheap must-do-first steps (download + MTP check) and
+# quantization do NOT depend on the bleeding-edge vLLM build. Only serve_image is gated
+# on VLLM_VERSION, so you can retire the "does Qwen3.5 ship MTP?" risk and produce the
+# 4-bit model before ever touching vLLM.
+#   io_image    : weights download + MTP inspection (stdlib + hf_hub; no torch, no vLLM)
+#   quant_image : 4-bit quantization (torch + llm-compressor; no vLLM)
+#   serve_image : vLLM serving / latency / quality  <-- the only vLLM-version-sensitive one
+io_image = with_code(
+    modal.Image.debian_slim(python_version="3.11")
+    .pip_install("huggingface_hub[hf_transfer]>=0.24")
+    .env({"HF_HUB_ENABLE_HF_TRANSFER": "1"})
+)
+
+quant_image = with_code(
+    modal.Image.debian_slim(python_version="3.11")
+    .pip_install(
+        "torch>=2.3",
+        "transformers>=4.44",
+        "llmcompressor>=0.3.0",
+        "datasets>=2.20",
+        "accelerate>=0.30",
+        "safetensors>=0.4",
+        "huggingface_hub[hf_transfer]>=0.24",
+    )
+    .env({"HF_HUB_ENABLE_HF_TRANSFER": "1"})
+)
+
+serve_image = with_code(
     modal.Image.debian_slim(python_version="3.11")
     .pip_install(
         f"vllm=={VLLM_VERSION}",
-        "huggingface_hub[hf_transfer]>=0.24",
-        "llmcompressor>=0.3.0",
         "transformers>=4.44",
         "fastapi>=0.110",
         "uvicorn[standard]>=0.29",
@@ -122,9 +168,6 @@ image = (
         "immutabledict",
     )
     .env({"HF_HUB_ENABLE_HF_TRANSFER": "1"})
-    .add_local_dir("serve", remote_path="/root/serve")
-    .add_local_dir("eval", remote_path="/root/eval")
-    .add_local_dir("quantize", remote_path="/root/quantize")
 )
 
 models = modal.Volume.from_name("adaptfm-models", create_if_missing=True)
@@ -137,7 +180,7 @@ HOUR = 60 * 60
 # --------------------------------------------------------------------------- #
 #  Phase 0: download + inspect                                                 #
 # --------------------------------------------------------------------------- #
-@app.function(image=image, volumes=VOLUMES, timeout=2 * HOUR)
+@app.function(image=io_image, volumes=VOLUMES, timeout=2 * HOUR, secrets=HF_SECRETS)
 def download_base():
     from huggingface_hub import snapshot_download
 
@@ -149,7 +192,7 @@ def download_base():
     subprocess.run(["python", "/root/eval/check_mtp.py", dest], check=False)
 
 
-@app.function(image=image, volumes=VOLUMES, timeout=HOUR)
+@app.function(image=io_image, volumes=VOLUMES, timeout=HOUR)
 def inspect_model(which: str = "base"):
     path = {"base": "/models/qwen-base", "awq": "/models/qwen-awq"}.get(which, which)
     # STRICT for the quantized model: MTP head + lm_head MUST stay high-precision.
@@ -162,7 +205,7 @@ def inspect_model(which: str = "base"):
 # --------------------------------------------------------------------------- #
 #  Phase 1: quantize                                                           #
 # --------------------------------------------------------------------------- #
-@app.function(image=image, gpu=GPU, volumes=VOLUMES, timeout=2 * HOUR)
+@app.function(image=quant_image, gpu=GPU, volumes=VOLUMES, timeout=2 * HOUR, secrets=HF_SECRETS)
 def quantize_model():
     cmd = [
         "python", "/root/quantize/awq_quantize.py",
@@ -182,6 +225,12 @@ def _boot_serve(phase: str) -> subprocess.Popen:
     import httpx
 
     cfg = PHASE_CONFIGS[phase]
+    if not os.path.isdir(cfg["MODEL_PATH"]):
+        raise SystemExit(
+            f"[serve] MODEL_PATH {cfg['MODEL_PATH']} does not exist. For phase1/2/3, run "
+            f"`modal run modal_app.py::quantize` first. To serve/measure the BASE model, "
+            f"use `--phase baseline`."
+        )
     env = os.environ.copy()
     env.update(cfg)
     env.setdefault("SERVED_MODEL_NAME", MODEL_REPO)
@@ -206,7 +255,7 @@ def _boot_serve(phase: str) -> subprocess.Popen:
 # --------------------------------------------------------------------------- #
 #  Latency benchmark (self-contained: boots serve, measures, tears down)       #
 # --------------------------------------------------------------------------- #
-@app.function(image=image, gpu=GPU, volumes=VOLUMES, timeout=2 * HOUR)
+@app.function(image=serve_image, gpu=GPU, volumes=VOLUMES, timeout=2 * HOUR, secrets=HF_SECRETS)
 def bench_fn(phase: str = "phase1", save_baseline: bool = False, runs: int = 50):
     cfg = PHASE_CONFIGS[phase]
     proc = _boot_serve(phase)
@@ -232,7 +281,7 @@ def bench_fn(phase: str = "phase1", save_baseline: bool = False, runs: int = 50)
 # --------------------------------------------------------------------------- #
 #  Quality gates (boots serve, runs lm-eval at a sample fraction)              #
 # --------------------------------------------------------------------------- #
-@app.function(image=image, gpu=GPU, volumes=VOLUMES, timeout=4 * HOUR)
+@app.function(image=serve_image, gpu=GPU, volumes=VOLUMES, timeout=4 * HOUR, secrets=HF_SECRETS)
 def quality_fn(phase: str = "phase1", limit: float = 0.1):
     """Run the three quality gates against the live server.
 
@@ -271,10 +320,16 @@ def quality_fn(phase: str = "phase1", limit: float = 0.1):
 # --------------------------------------------------------------------------- #
 #  Interactive serving: `modal serve modal_app.py`                             #
 # --------------------------------------------------------------------------- #
-@app.function(image=image, gpu=GPU, volumes=VOLUMES, timeout=4 * HOUR, max_containers=1)
+@app.function(image=serve_image, gpu=GPU, volumes=VOLUMES, timeout=4 * HOUR,
+              max_containers=1, secrets=HF_SECRETS)
 @modal.web_server(8080, startup_timeout=900)
 def serve_web():
     cfg = PHASE_CONFIGS[DEFAULT_PHASE]
+    if not os.path.isdir(cfg["MODEL_PATH"]):
+        raise SystemExit(
+            f"[serve_web] {cfg['MODEL_PATH']} not found for phase '{DEFAULT_PHASE}'. "
+            f"Quantize first, or `set ADAPTFM_PHASE=baseline` to serve the base model."
+        )
     env_updates = {**cfg, "SERVED_MODEL_NAME": MODEL_REPO}
     for k, v in env_updates.items():
         os.environ[k] = v

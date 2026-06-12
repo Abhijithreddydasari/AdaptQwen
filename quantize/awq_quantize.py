@@ -41,14 +41,37 @@ DTYPE_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4,
 # --------------------------------------------------------------------------- #
 #  Quantization                                                                #
 # --------------------------------------------------------------------------- #
+def _load_model(src: str):
+    """Load the model robustly. Qwen3.5's arch is `Qwen3_5ForConditionalGeneration`, so we
+    resolve the exact class from config.architectures first (works if the installed
+    transformers ships it natively), then fall back to the auto classes."""
+    import transformers
+    from transformers import AutoConfig, AutoTokenizer
+
+    kw = dict(torch_dtype="auto", device_map="auto", trust_remote_code=True)
+    cfg = AutoConfig.from_pretrained(src, trust_remote_code=True)
+    arch = (getattr(cfg, "architectures", None) or [None])[0]
+    cls = getattr(transformers, arch, None) if arch else None
+
+    if cls is not None:
+        print(f"[awq] loading via {arch}")
+        model = cls.from_pretrained(src, **kw)
+    else:
+        print(f"[awq] '{arch}' is not a top-level transformers class; trying AutoModelForCausalLM")
+        try:
+            model = transformers.AutoModelForCausalLM.from_pretrained(src, **kw)
+        except Exception as e:  # noqa: BLE001
+            print(f"[awq] AutoModelForCausalLM failed ({e}); falling back to AutoModel")
+            model = transformers.AutoModel.from_pretrained(src, **kw)
+    tokenizer = AutoTokenizer.from_pretrained(src, trust_remote_code=True)
+    return model, tokenizer
+
+
 def quantize(src: str, dst: str, bits: int, group_size: int, n_calib: int, seqlen: int):
-    from transformers import AutoModelForCausalLM, AutoTokenizer
     from llmcompressor import oneshot
 
     print(f"[awq] loading {src}")
-    model = AutoModelForCausalLM.from_pretrained(
-        src, torch_dtype="auto", device_map="auto", trust_remote_code=True)
-    tokenizer = AutoTokenizer.from_pretrained(src, trust_remote_code=True)
+    model, tokenizer = _load_model(src)
 
     scheme = f"W{bits}A16"
     try:
